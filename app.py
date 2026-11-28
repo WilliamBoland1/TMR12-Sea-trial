@@ -8,7 +8,7 @@ import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
 
-from tmr12 import cluster, data, forest, maps
+from tmr12 import cluster, data, eda, forest, maps
 
 st.set_page_config(page_title='TMR12 wave radar data', page_icon='🌊', layout='wide')
 alt.data_transformers.disable_max_rows()
@@ -17,7 +17,7 @@ BLUE, ORANGE, AQUA, BUOY, GREY, SHADE = '#2a78d6', '#eb6834', '#1baf7a', '#6250d
 RED, MID, INK, SURFACE = '#e34948', '#f0efec', '#0b0b0b', '#fcfcfb'
 BUOY_COLORS = {'A': BLUE, 'D': '#eda100'}  # lines only; the buoys in data/raw/buoys/buoy_wave_params_trial.csv
 PHASES = ['Quay', 'Transit', 'Station']
-DAYS = data.days()
+DAYS = eda.available_days()   # {day: raw folder, or None when only data/processed/ is there (git clone)}
 MAX_KM = 10.0   # main plots leave out 10-min blocks further than this from their buoy
 
 SHIP_VARS = {'speed_kn': 'Speed [kn]', 'roll_std': 'Roll std [°]', 'pitch_std': 'Pitch std [°]',
@@ -219,7 +219,8 @@ def pick_buoy(day):
 
 
 def day_caption(day):
-    return f'{pd.Timestamp(day):%A %d %B %Y} · {data.PLAN.get(day, "")} · data/raw/ship/{DAYS[day].name}/'
+    src = f'data/raw/ship/{DAYS[day].name}/' if DAYS[day] else f'data/processed/ship_10s_{day}.parquet'
+    return f'{pd.Timestamp(day):%A %d %B %Y} · {data.PLAN.get(day, "")} · {src}'
 
 
 # ---------- story helpers: every step = question, short text, main plot, takeaway, details, next ----------
@@ -307,6 +308,11 @@ def page_day():
         st.markdown('**Phases of the day** (statistics over every raw sample in the phase)')
         show_table(p[['phase', 'start', 'end', 'minutes', 'roll_std', 'pitch_std', 'heave_hs_m']])
         st.markdown('**Raw 100 Hz signals, every CSV column** (2-minute window)')
+        if DAYS[day] is None:
+            st.info('The raw 100 Hz files are not in the repository (about 5.4 GB). Put them in data/raw/ship/ '
+                    'to see this plot.')
+            next_step(2)
+            return
         default = (stations.start_l.iloc[0] + pd.Timedelta('10min')) if len(stations) else s.local.iloc[len(s) // 2]
         t = st.slider('Window start', first, last - timedelta(minutes=2), default.floor('min').to_pydatetime(),
                       step=timedelta(seconds=10), format='HH:mm:ss')
@@ -338,10 +344,11 @@ def page_quality():
     a = load_all()
     rows = []
     for d in DAYS:
-        c = data.ship_checks(load_day(d), DAYS[d])
+        c = eda.ship_checks(load_day(d), DAYS[d])   # csv_columns is NaN without the raw files
         c['quay_heave_4σ_m'] = 4 * data.within(a[(a.day == d) & (a.phase == 'Quay')], 'height') / 100
         ok = (c['complete_pct'] == 100 and c['min_samples_per_file'] == 1000 and c['gaps_over_11s'] == 0
-              and c['nan_values'] == 0 and c['out_of_range'] == 0 and c['csv_columns'] == len(data.COLS))
+              and c['nan_values'] == 0 and c['out_of_range'] == 0
+              and (pd.isna(c['csv_columns']) or c['csv_columns'] == len(data.COLS)))
         rows.append({'day': d, 'status': '✅ OK' if ok else '⚠️ check', **c})
     ship = pd.DataFrame(rows)
     st.markdown('**Ship logs, one row per day**')
@@ -375,15 +382,18 @@ def page_quality():
     with st.expander('Show details: every check, sensor update rates, lineage'):
         show_table(ship)
         st.caption('expected = files a 10 s cadence gives over the logged span · every file should hold 1000 samples '
-                   f'(10 s × 100 Hz) in {len(data.COLS)} columns · out_of_range uses the limits at the top of '
-                   'tmr12/data.py.')
+                   f'(10 s × 100 Hz) in {len(data.COLS)} columns (empty csv_columns = raw files not here, not '
+                   'checked) · out_of_range uses the limits at the top of tmr12/data.py.')
         rates = {}
         for d in DAYS:
             st1 = load_phases(d).query('phase == "Station 1"')
-            if len(st1):
+            if len(st1) and DAYS[d]:
                 rates[d] = data.update_rates(load_raw(d, (st1.start.iloc[0] + pd.Timedelta('10min')).floor('min')))
         st.markdown('**Effective update rate per raw column** (changes per second, 2 minutes into Station 1)')
-        show_table(pd.DataFrame(rates).T.rename_axis('day').reset_index())
+        if rates:
+            show_table(pd.DataFrame(rates).T.rename_axis('day').reset_index())
+        else:
+            st.info('Needs the raw 100 Hz files in data/raw/ship/ (not in the repository).')
         st.caption('Rows are logged at 100 Hz, but not every sensor delivers 100 Hz. Roll, pitch and the rotation rates '
                    'change about 95 times a second (true 100 Hz). The GNSS columns (position, height, velocities, '
                    'column 4) change about 10 times a second on 30 Oct–2 Nov and about 25 on 3 Nov: the GNSS output '
